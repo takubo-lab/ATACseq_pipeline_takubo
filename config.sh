@@ -14,6 +14,15 @@
 # --- プロジェクトのルートディレクトリ (このファイルがある場所を自動検出) ---
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# --- ピーク選択（--peak-mode が優先） ---
+# ask は端末で選択、非対話時は legacy。既存プロジェクトで未指定なら legacy。
+PEAK_MODE="ask"            # legacy / idr / ask
+IDR_BIN="idr"              # 別環境の idr 実行ファイルも指定可能
+IDR_THRESHOLD=0.05         # global IDR < 閾値
+IDR_PAIR_FRACTION=0.5      # 群内の全ペアのうち必要な通過割合（切り上げ）
+BG_BIN_SIZE=2000           # csaw 背景 bin 幅 (bp)
+BG_FOLD=3                  # 全体の候補を背景比がこの値を超える場合に採用
+
 # --- サンプルシート ---
 # sample_name <TAB> group の TSV (ヘッダー行あり)
 # sample_name は fastq/{sample_name}_{lane}_[12].fq.gz の {sample_name} に対応
@@ -129,9 +138,10 @@ SUMMIT_HALFWIDTH=125
 #   "" (空)   : ヒストグラム (Peak_nomodel/Histogram_peaks.png) と
 #               分布データ (Peak_nomodel/peak_logcpm.tsv) を出力して
 #               一時停止する。プロットを確認して数値を入力し、
-#               ./run_pipeline.sh --from 3 で再実行。
+#               ./run_pipeline.sh --from 3b で再実行。
 #   数値      : 例) "-1" / "0" / "1" — 指定値未満のピークを除去して続行
 #   "auto"    : ヒストグラムの最初の谷を自動検出 (確認不要な場合)
+#   "none"    : 全ピークをそのまま下流へ。DAR の低カウント除外は Step 5 の filterByExpr のみ
 PEAK_LOGCPM_THRESHOLD=""
 
 # =============================================================================

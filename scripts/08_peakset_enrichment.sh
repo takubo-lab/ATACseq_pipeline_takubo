@@ -21,6 +21,7 @@ set -euo pipefail
 
 _cfg="${PIPELINE_CONFIG_FILE:-$(dirname "$0")/../config.sh}"
 source "${_cfg}"
+source "$(dirname "$0")/run_log.sh"
 
 FROM_SUB="${PIPELINE_FROM_SUBSTEP:-}"
 FORCE="${PIPELINE_FORCE:-false}"
@@ -74,9 +75,12 @@ parse_set_metadata() {
   printf '%s\t%s\t%s\t%s\n' "${source_label}" "${comparison_name}" "${direction}" "${fdr_label}"
 }
 
-peak_dir="${DIR}/${DIR_PEAKS}"
+peak_dir="${PIPELINE_PEAK_DIR:-${DIR}/${DIR_PEAKS}}"
 reference_bed="${FGSEA_REFERENCE_BED:-${peak_dir}/Peaks_250bp_th0.bed}"
 reference_bed="$(resolve_path "${reference_bed}")"
+if [[ "${PIPELINE_PEAK_MODE:-legacy}" == idr ]]; then
+  reference_bed="$PIPELINE_FGSEA_REFERENCE_BED"
+fi
 
 if [[ ! -f "${reference_bed}" && -f "${peak_dir}/Peak_250bp_th0.bed" ]]; then
   reference_bed="${peak_dir}/Peak_250bp_th0.bed"
@@ -104,6 +108,7 @@ else
   should_run_sub b && run_enrichment="true"
 fi
 
+record_event 8 param FGSEA_REFERENCE_BED "$reference_bed"
 mkdir -p "${library_dir}" "${normalized_dir}" "${results_dir}"
 
 if [[ "${run_prepare}" == "true" ]]; then
@@ -113,10 +118,12 @@ if [[ "${run_prepare}" == "true" ]]; then
   while IFS= read -r src_dir; do
     [[ -n "${src_dir}" ]] || continue
     if [[ ! -d "${src_dir}" ]]; then
+      record_event 8a skip "$src_dir" "ディレクトリなし"
       echo "  WARN: region-set directory not found, skipping: ${src_dir}"
       continue
     fi
 
+    record_event 8a param FGSEA_SET_SOURCES "$src_dir"
     source_label="$(basename "${src_dir}")"
     source_label="${source_label#Differential_Peak_}"
     source_out_dir="${normalized_dir}/${source_label}"
@@ -127,6 +134,7 @@ if [[ "${run_prepare}" == "true" ]]; then
     shopt -u nullglob
 
     if [[ ${#bed_files[@]} -eq 0 ]]; then
+      record_event 8a skip "$src_dir" "BED なし"
       echo "  WARN: no BED files found in ${src_dir}"
       continue
     fi
@@ -137,9 +145,11 @@ if [[ "${run_prepare}" == "true" ]]; then
 
       normalized_bed="${source_out_dir}/${base_name}.bed"
       if [[ "${FORCE}" == "true" || ! -s "${normalized_bed}" ]]; then
-        bedtools intersect -a "${reference_bed}" -b "${input_bed}" -wa |
+        run_logged 8a bedtools intersect -a "${reference_bed}" -b "${input_bed}" -wa |
           sort -k1,1 -k2,2n -k3,3n |
           awk '!seen[$0]++' > "${normalized_bed}"
+      else
+        record_event 8a reuse "$base_name" "$normalized_bed"
       fi
 
       peak_count=$(wc -l < "${normalized_bed}")
@@ -165,10 +175,12 @@ if [[ "${run_enrichment}" == "true" ]]; then
     exit 1
   fi
 
+  record_params 8b PIPELINE_FGSEA_MIN_SIZE PIPELINE_FGSEA_MAX_SIZE PIPELINE_FGSEA_PADJ
+  if [[ "$run_prepare" == false ]]; then record_event 8a reuse "manifest" "$manifest_file"; fi
   export PIPELINE_FGSEA_REFERENCE_BED="${reference_bed}"
   export PIPELINE_PEAK_SET_LIBRARY_DIR="${library_dir}"
   export PIPELINE_PEAK_SET_MANIFEST="${manifest_file}"
   export PIPELINE_FGSEA_RESULTS_DIR="${results_dir}"
 
-  Rscript "${SCRIPT_DIR}/08_peakset_fgsea.R"
+  run_logged 8b Rscript "${SCRIPT_DIR}/08_peakset_fgsea.R"
 fi

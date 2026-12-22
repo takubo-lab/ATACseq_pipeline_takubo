@@ -1,0 +1,10 @@
+# Optional side environment. IDR 2.0.4.2 uses numpy.int (removed in NumPy 1.24).
+name: atacseq_idr
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.10
+  - numpy=1.23.5
+  - idr=2.0.4.2

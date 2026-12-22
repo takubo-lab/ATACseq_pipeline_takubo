@@ -101,6 +101,15 @@ PIPELINE_ROOT="${PIPELINE_ROOT}"
 # --- プロジェクトのルートディレクトリ ---
 DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 
+# --- ピーク選択（--peak-mode が優先） ---
+# ask は端末で選択、非対話時は legacy。既存プロジェクトで未指定なら legacy。
+PEAK_MODE="ask"            # legacy / idr / ask
+IDR_BIN="idr"              # 別環境の idr 実行ファイルも指定可能
+IDR_THRESHOLD=0.05         # global IDR < 閾値
+IDR_PAIR_FRACTION=0.5      # 群内の全ペアのうち必要な通過割合（切り上げ）
+BG_BIN_SIZE=2000           # csaw 背景 bin 幅 (bp)
+BG_FOLD=3                  # 全体の候補を背景比がこの値を超える場合に採用
+
 # --- サンプルシート ---
 SAMPLES_TSV="\${DIR}/samples.tsv"
 
@@ -135,6 +144,9 @@ MAX_RAM_RECORDS=2500000
 #  STEP 1 — MAPPING
 # =============================================================================
 BOWTIE2_MAX_INSERT=700
+MAPQ_FILTER=0
+TRIM_QUALITY=20
+TRIM_MIN_LENGTH=""
 FILTER_NFR="false"
 NFR_MAXFRAG=200
 
@@ -152,6 +164,7 @@ SUMMIT_HALFWIDTH=125
 # =============================================================================
 #  STEP 3 — PEAK COUNTS
 # =============================================================================
+# "" で一時停止、"none" で全ピークを渡す、数値で固定、"auto" で谷を検出
 PEAK_LOGCPM_THRESHOLD=""
 
 # =============================================================================

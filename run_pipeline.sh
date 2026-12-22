@@ -10,6 +10,7 @@
 #    ./run_pipeline.sh --steps 2b,4c     # 指定 substep のみ実行
 #    ./run_pipeline.sh --force --from 2b # 既存出力を無視して再実行
 #    ./run_pipeline.sh --config /path/to/project/config.sh  # 外部プロジェクト
+#    ./run_pipeline.sh --peak-mode legacy|idr|ask  # 起動時に方式を指定
 #    ./run_pipeline.sh --version         # バージョン表示
 #
 #  ── Substep 一覧 ─────────────────────────────────────────
@@ -43,11 +44,13 @@ IFS=$'\n\t'
 # =============================================================================
 PIPELINE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+printf -v PIPELINE_CMD '%q ' "$0" "$@"
 FROM_STEP=1
 FROM_SUB=""
 TO_STEP=8
 ONLY_STEPS=""          # --steps 用 (カンマ区切り, 例: "2b,5,6")
 FORCE="false"
+MODE_OPTION=""
 CONFIG_FILE=""         # --config 用 (外部プロジェクトの config.sh)
 declare -A STEP_FROM_SUB   # --steps 用: step番号 → 開始 substep
 
@@ -81,6 +84,9 @@ while [[ $# -gt 0 ]]; do
         fi
       done
       shift 2 ;;
+    --peak-mode)
+      MODE_OPTION="${2:?--peak-mode requires legacy, idr or ask}"
+      shift 2 ;;
     --config)
       CONFIG_FILE="$2"
       shift 2 ;;
@@ -92,7 +98,7 @@ while [[ $# -gt 0 ]]; do
       echo "ATACseq_pipeline_takubo v$(get_pipeline_version) ($(get_git_commit))"
       exit 0 ;;
     -h|--help)
-      grep '^#' "$0" | head -50 | sed 's/^# \{0,2\}//'
+      head -50 "$0" | grep '^#' | sed 's/^# \{0,2\}//'
       exit 0 ;;
     *)
       echo "Unknown argument: $1  (try --help)"
@@ -121,24 +127,77 @@ if [[ "${current_env}" != "${EXPECTED_ENV}" ]]; then
 fi
 
 # --- 設定読み込み ---
-if [[ -n "$CONFIG_FILE" ]]; then
-  if [[ ! -f "$CONFIG_FILE" ]]; then
-    echo "ERROR: Config file not found: ${CONFIG_FILE}"
-    exit 1
+PIPELINE_CONFIG_FILE="${CONFIG_FILE:-${PIPELINE_ROOT}/config.sh}"
+if [[ ! -f "$PIPELINE_CONFIG_FILE" ]]; then
+  echo "ERROR: Config file not found: ${PIPELINE_CONFIG_FILE}"
+  exit 1
+fi
+export PIPELINE_CONFIG_FILE
+# STANDARD_CHR=( $(printf ...) ) は通常の単語分割で展開する。
+IFS=$' \t\n'
+source "$PIPELINE_CONFIG_FILE"
+IFS=$'\n\t'
+source "${PIPELINE_ROOT}/scripts/run_log.sh"
+
+# CLI > config > legacy。旧プロジェクトと非対話ジョブには新たな入力を要求しない。
+PEAK_MODE="${MODE_OPTION:-${PEAK_MODE:-legacy}}"
+if [[ "$PEAK_MODE" == ask ]]; then
+  PEAK_MODE=legacy
+  if [[ -t 0 ]]; then
+    echo "ピークの選択方法"
+    echo "  1) legacy  全体 MACS3 + aveLogCPM（従来方式）"
+    echo "  2) idr     全体の背景濃縮 または 群別 IDR（DAR は別集計）"
+    read -rp "選択 [1/2, 既定 1]: " choice
+    case "$choice" in
+      1|legacy|"") ;;
+      2|idr) PEAK_MODE=idr ;;
+      *) echo "ERROR: 1 または 2 を選択してください。"; exit 2 ;;
+    esac
   fi
-  export PIPELINE_CONFIG_FILE="$CONFIG_FILE"
-  source "$CONFIG_FILE"
-else
-  source "${PIPELINE_ROOT}/config.sh"
+fi
+case "$PEAK_MODE" in
+  legacy) ;;
+  idr)
+    DIR_PEAKS+=/idr
+    DIR_PLOTS+=/idr
+    DIR_BW+=/idr
+    DIR_MERGEDBAM+=/idr
+    FGSEA_REFERENCE_BED="${DIR}/${DIR_PEAKS}/edgeR/DAR_tested.bed"
+    PIPELINE_IDR_BIN="${IDR_BIN:-idr}"
+    if [[ "$PIPELINE_IDR_BIN" == idr && -n "${CONDA_PREFIX:-}" && -x "$CONDA_PREFIX/../atacseq_idr/bin/idr" ]]; then
+      PIPELINE_IDR_BIN="$(realpath "$CONDA_PREFIX/../atacseq_idr/bin/idr")"
+    fi
+    export PIPELINE_IDR_BIN
+    export PIPELINE_IDR_THRESHOLD="${IDR_THRESHOLD:-0.05}"
+    export PIPELINE_IDR_PAIR_FRACTION="${IDR_PAIR_FRACTION:-0.5}"
+    export PIPELINE_BG_BIN_SIZE="${BG_BIN_SIZE:-2000}"
+    export PIPELINE_BG_FOLD="${BG_FOLD:-3}"
+    export PIPELINE_HALFWIDTH="$SUMMIT_HALFWIDTH"
+    PIPELINE_CHROMS=$(IFS=,; echo "${STANDARD_CHR[*]}")
+    export PIPELINE_CHROMS
+    ;;
+  *) echo "ERROR: --peak-mode must be legacy, idr or ask"; exit 2 ;;
+esac
+export PIPELINE_PEAK_MODE="$PEAK_MODE"
+# Conda の R が未初期化の renv を自動取得するのを防ぐ。明示設定は優先する。
+if [[ "$current_env" == "$EXPECTED_ENV" && ! -d "${PIPELINE_ROOT}/renv/library" ]]; then
+  export RENV_CONFIG_AUTOLOADER_ENABLED="${RENV_CONFIG_AUTOLOADER_ENABLED:-FALSE}"
 fi
 
-# --- ロック取得 ---
-acquire_lock "${DIR}"
+# Step 8 追加前に init_project.sh で作成した設定も利用可能にする。
+: "${FGSEA_MIN_SIZE:=15}" "${FGSEA_MAX_SIZE:=500}" "${FGSEA_PADJ:=0.05}"
+: "${FGSEA_REFERENCE_BED:=${DIR}/${DIR_PEAKS}/Peaks_250bp_th0.bed}"
+: "${DIR_PEAKSET_LIBRARY:=PeakSetLibrary}" "${DIR_FGSEA:=PeakSetEnrichment}"
+export DIR_PEAKSET_LIBRARY DIR_FGSEA
 
-# --- ログ設定 ---
-mkdir -p "${DIR}/logs"
-LOG="${DIR}/logs/pipeline_$(date +%Y%m%d_%H%M%S).log"
-exec > >(tee -a "$LOG") 2>&1
+# setup_env.sh がインストールした Picard を標準パスの代替として使用。
+if [[ "${PICARD_JAR:-}" == "$HOME/picard/picard.jar" && ! -f "$PICARD_JAR" ]] && command -v picard >/dev/null; then
+  packaged_jar="$(dirname "$(realpath "$(command -v picard)")")/picard.jar"
+  if [[ -f "$packaged_jar" ]]; then PICARD_JAR="$packaged_jar"; fi
+fi
+export PIPELINE_PICARD_JAR="${PICARD_JAR:-}"
+acquire_lock "${DIR}"
+start_run_log
 
 # --- バナー表示 ---
 echo "=============================================="
@@ -147,11 +206,18 @@ print_version_banner
 echo " Date   : $(date)"
 echo " User   : $(whoami)@$(hostname)"
 echo " Project : ${DIR}"
+echo " Mode   : ${PEAK_MODE}  (${DIR}/${DIR_PEAKS})"
 echo " Log    : ${LOG}"
 echo "  --from ${FROM_STEP}${FROM_SUB}  --to ${TO_STEP}  --force=${FORCE}"
 [[ -n "$ONLY_STEPS" ]] && echo "  --steps ${ONLY_STEPS}"
 [[ -n "$CONFIG_FILE" ]] && echo "  --config ${CONFIG_FILE}"
 echo "=============================================="
+
+# --- 環境アクティベート ---
+if [[ -n "${MACS3_ENV}" && -f "${MACS3_ENV}" ]]; then
+  # shellcheck source=/dev/null
+  source "${MACS3_ENV}"
+fi
 
 # --- Provenance 記録 ---
 generate_provenance "${DIR}"
@@ -187,7 +253,39 @@ run_step() {
   echo "  Started : $(date)"
   export PIPELINE_FROM_SUBSTEP="$(get_from_substep "${step_num}")"
   export PIPELINE_FORCE="${FORCE}"
-  "$@"
+  record_event "$step_num" start "$step_name" "$PIPELINE_FROM_SUBSTEP"
+  if [[ "$PEAK_MODE" == idr ]]; then
+    if [[ "$step_num" == 2 || "$step_num" == 3 ]]; then
+      rm -f "$PIPELINE_PEAK_DIR/step3.complete"
+    elif (( step_num > 3 )); then
+      local marker="$PIPELINE_PEAK_DIR/step3.complete"
+      if [[ ! -s "$marker" || "$(head -1 "$marker")" != "$(sha256sum < "$SAMPLES_TSV" | cut -d' ' -f1)" ]]; then
+        record_event "$step_num" warning "入力確認" "Step 3 が未完了、またはサンプルシートが変更されています。"
+        record_event "$step_num" end failed 1
+        echo "ERROR: IDR モードの Step 3 が未完了、またはサンプルシートが変更されています。--peak-mode idr --steps 2,3 で実行してください。"
+        exit 1
+      fi
+      record_event "$step_num" param "Step 3 の実行記録" "$(tail -1 "$marker")"
+    fi
+  fi
+  local rc=0
+  run_logged "$step_num" "$@" || rc=$?
+  if [[ "$step_num" == 3 && "$rc" == 99 ]]; then
+    RUN_STATE=paused
+    record_event 3 end paused "$rc"
+    echo "Step 3a で一時停止しました。$PIPELINE_PEAK_DIR/Histogram_peaks.png を確認してください。"
+    echo "設定ファイルで PEAK_LOGCPM_THRESHOLD を指定して再開できます。"
+    printf '  %q --config %q --peak-mode legacy --from 3b\n' "$0" "$PIPELINE_CONFIG_FILE"
+    exit 0
+  elif (( rc != 0 )); then
+    record_event "$step_num" end failed "$rc"
+    echo "ERROR: Step ${step_num} failed (exit code ${rc})"
+    exit "$rc"
+  fi
+  if [[ "$step_num" == 3 && "$PEAK_MODE" == idr ]]; then
+    printf '%s\n' "$(sha256sum < "$SAMPLES_TSV" | cut -d' ' -f1)" "$PIPELINE_RUN_DIR" > "$PIPELINE_PEAK_DIR/step3.complete"
+  fi
+  record_event "$step_num" end complete "$rc"
   echo "  Finished: $(date)"
 }
 
@@ -204,10 +302,29 @@ check_tool() {
 }
 
 echo "--- Checking required tools ---"
-for tool in trim_galore bowtie2 samtools bedtools; do
-  check_tool "$tool"
-done
-[[ -f "${PICARD_JAR}" ]] || { echo "ERROR: picard.jar not found at ${PICARD_JAR}"; exit 1; }
+if [[ "$PEAK_MODE" == idr ]]; then
+  check_tool python3
+  if should_run 2 && [[ "$(get_from_substep 2)" != b ]]; then
+    check_tool macs3
+    if ! command -v "$PIPELINE_IDR_BIN" >/dev/null; then
+      echo "ERROR: $PIPELINE_IDR_BIN がありません。README の IDR 環境を作成し IDR_BIN を指定してください。"
+      exit 1
+    fi
+    record_event 0 software idr "$("$PIPELINE_IDR_BIN" --version 2>&1 | head -1)"
+  fi
+fi
+if should_run 1; then
+  for tool in trim_galore bowtie2 samtools; do
+    check_tool "$tool"
+  done
+  [[ -f "${PICARD_JAR}" ]] || { echo "ERROR: picard.jar not found at ${PICARD_JAR}"; exit 1; }
+fi
+if should_run 2 || should_run 4 || should_run 8; then
+  check_tool bedtools
+fi
+if should_run 2 || should_run 4; then
+  check_tool samtools
+fi
 
 # HOMER チェック (Step 6 を実行する場合のみ)
 if should_run 6; then
@@ -216,7 +333,7 @@ if should_run 6; then
     echo "       See: http://homer.ucsd.edu/homer/introduction/install.html"
     exit 1
   fi
-  _homer_bin="$(dirname "$(command -v findMotifsGenome.pl)")"
+  _homer_bin="$(dirname "$(realpath "$(command -v findMotifsGenome.pl)")")"
   _homer_genome_dir="${_homer_bin}/../data/genomes/${HOMER_GENOME}"
   if [[ ! -d "${_homer_genome_dir}" ]]; then
     echo "ERROR: HOMER genome '${HOMER_GENOME}' is not installed."
@@ -226,12 +343,6 @@ if should_run 6; then
 fi
 
 echo "  Required tools: OK"
-
-# --- 環境アクティベート ---
-if [[ -n "${MACS3_ENV}" && -f "${MACS3_ENV}" ]]; then
-  # shellcheck source=/dev/null
-  source "${MACS3_ENV}"
-fi
 
 # --- 設定変数を R スクリプトに渡す環境変数として export ---
 export PIPELINE_DIR="${DIR}"
@@ -275,31 +386,7 @@ fi
 #  Step 3 – Peak Counts           (3a=csaw+histogram  3b=filter)
 # =============================================================================
 if should_run 3; then
-  echo ""
-  echo "====== Step 3: Peak Counts ======"
-  echo "  Started : $(date)"
-  export PIPELINE_FROM_SUBSTEP="$(get_from_substep 3)"
-  export PIPELINE_FORCE="${FORCE}"
-
-  set +e
-  Rscript "${SCRIPT_DIR}/03_peak_counts.R"
-  _exit=$?
-  set -e
-
-  if [[ $_exit -eq 99 ]]; then
-    echo ""
-    echo "┌──────────────────────────────────────────────────────────┐"
-    echo "│  ⏸  Pipeline PAUSED — threshold 未設定                  │"
-    echo "│  Peak_nomodel/Histogram_peaks.png を確認し               │"
-    echo "│  config.sh の PEAK_LOGCPM_THRESHOLD に値を設定後:        │"
-    echo "│    ./run_pipeline.sh --from 3b   で再実行                │"
-    echo "└──────────────────────────────────────────────────────────┘"
-    exit 0
-  elif [[ $_exit -ne 0 ]]; then
-    echo "ERROR: Step 3 failed (exit code ${_exit})"
-    exit $_exit
-  fi
-  echo "  Finished: $(date)"
+  run_step 3 "Peak Counts" Rscript "${SCRIPT_DIR}/03_peak_counts.R"
 fi
 
 # =============================================================================
@@ -337,6 +424,7 @@ if should_run 8; then
   run_step 8 "Peak-set enrichment" bash "${SCRIPT_DIR}/08_peakset_enrichment.sh"
 fi
 
+RUN_STATE=complete
 echo ""
 echo "=============================================="
 echo " Pipeline COMPLETE: $(date)"

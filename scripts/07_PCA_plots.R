@@ -39,8 +39,12 @@ dar_lfc    <- as.numeric(Sys.getenv("PIPELINE_DAR_LFC", unset = "1"))
 dir.create(plots_dir, showWarnings = FALSE, recursive = TRUE)
 
 # --- サンプルシート ---
+idr_mode <- Sys.getenv("PIPELINE_PEAK_MODE", "legacy") == "idr"
 samples_df <- read.table(samples_tsv, header = TRUE, sep = "\t",
-                         comment.char = "#", stringsAsFactors = FALSE)
+                         comment.char = "#", stringsAsFactors = FALSE,
+                         colClasses = if (idr_mode) "character" else NA,
+                         na.strings = if (idr_mode) character() else "NA",
+                         quote = if (idr_mode) "" else "\"'")
 colnames(samples_df) <- c("sample_name", "group")
 group_levels <- unique(samples_df$group)
 n_groups     <- length(group_levels)
@@ -52,7 +56,7 @@ grp_colors <- setNames(
 )
 
 # --- カウントデータ読み込み ---
-counts_file <- file.path(peak_dir, "PeakCounts_th0.txt")
+counts_file <- file.path(peak_dir, if (idr_mode) "Master_counts.tsv" else "PeakCounts_th0.txt")
 stopifnot(file.exists(counts_file))
 d_raw <- fread(counts_file, sep = "\t")
 
@@ -84,6 +88,14 @@ message("Features for PCA: ", nrow(zscore_mat))
 # =============================================================================
 pca_res <- prcomp(t(zscore_mat), center = FALSE, scale. = FALSE)
 pct_var <- round(100 * summary(pca_res)$importance[2, ], 1)
+
+if (nzchar(Sys.getenv("PIPELINE_RUN_DIR"))) {
+  source(file.path(Sys.getenv("PIPELINE_ROOT"), "scripts", "run_log.R"))
+  record_event(7, "param", c("入力カウント行列", "PCA", "高分散ピーク選択数"),
+               c(counts_file, "CPM → z-score", n_top))
+  record_event(7, "result", c("PCA 使用ピーク数", "寄与率"),
+               c(nrow(zscore_mat), paste0("PC1 ", pct_var[1], "% · PC2 ", pct_var[2], "%")))
+}
 
 pca_df <- data.frame(
   pca_res$x[, 1:min(3, ncol(pca_res$x))],
@@ -205,6 +217,9 @@ if (n_groups >= 2 && requireNamespace("ggvenn", quietly = TRUE)) {
 
     # 2〜4 要素までベン図を描画
     if (length(dar_sets_up) <= 4) {
+      if (nzchar(Sys.getenv("PIPELINE_RUN_DIR"))) {
+        record_event(7, "param", c("Venn DAR_FDR", "Venn DAR_LFC"), c(dar_fdr, dar_lfc))
+      }
       p_venn_up <- ggvenn(dar_sets_up, show_percentage = FALSE) +
         ggtitle(paste0("Up-DAR overlap (FDR<", dar_fdr, ", logFC>", dar_lfc, ")"))
       ggsave(file.path(plots_dir, "Venn_up_DAR.png"), p_venn_up,

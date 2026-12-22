@@ -22,7 +22,7 @@ get_git_commit() {
     local hash
     hash=$(git -C "${PIPELINE_ROOT}" rev-parse --short HEAD 2>/dev/null)
     local dirty=""
-    if ! git -C "${PIPELINE_ROOT}" diff --quiet 2>/dev/null; then
+    if ! git -C "${PIPELINE_ROOT}" diff HEAD --quiet 2>/dev/null; then
       dirty="-dirty"
     fi
     echo "${hash}${dirty}"
@@ -51,7 +51,11 @@ get_tool_version() {
       trim_galore --version 2>/dev/null | grep -oP '[\d.]+' | head -1 || echo "N/A"
       ;;
     picard)
-      java -jar "${PICARD_JAR}" MarkDuplicates --version 2>&1 | head -1 || echo "N/A"
+      if [[ -f "${PICARD_JAR}" ]]; then
+        java -jar "${PICARD_JAR}" MarkDuplicates --version 2>&1 | head -1 || true
+      else
+        echo "N/A"
+      fi
       ;;
     deeptools)
       bamCoverage --version 2>/dev/null | awk '{print $2}' || echo "N/A"
@@ -72,7 +76,12 @@ get_tool_version() {
 generate_provenance() {
   local project_dir="$1"
   local provenance_file="${project_dir}/provenance.yml"
-  local config_file="${project_dir}/config.sh"
+  local config_file="${PIPELINE_CONFIG_FILE:-${project_dir}/config.sh}"
+  local samples_hash="N/A"
+  if [[ -f "$SAMPLES_TSV" ]]; then
+    samples_hash=$(sha256sum < "$SAMPLES_TSV" | awk '{print $1}')
+  fi
+  local IFS=' '
 
   local pipeline_version
   pipeline_version=$(get_pipeline_version)
@@ -80,8 +89,17 @@ generate_provenance() {
   git_commit=$(get_git_commit)
   local config_hash="N/A"
   if [[ -f "$config_file" ]]; then
-    config_hash=$(sha256sum "$config_file" 2>/dev/null | awk '{print $1}' || echo "N/A")
+    config_hash=$(sha256sum < "$config_file" 2>/dev/null | awk '{print $1}' || echo "N/A")
   fi
+
+  local tool
+  local -A versions
+  for tool in bowtie2 samtools macs3 bedtools trim_galore picard deeptools R; do
+    versions[$tool]=$(get_tool_version "$tool") || versions[$tool]="N/A"
+    if [[ -n "${PIPELINE_RUN_DIR:-}" ]]; then
+      record_event 0 software "$tool" "${versions[$tool]}"
+    fi
+  done
 
   cat > "$provenance_file" <<EOF
 # =============================================================================
@@ -101,18 +119,20 @@ execution:
   hostname: "$(hostname)"
   working_directory: "${project_dir}"
   config_sha256: "${config_hash}"
+  samples_sha256: "${samples_hash}"
 
 software:
-  bowtie2: "$(get_tool_version bowtie2)"
-  samtools: "$(get_tool_version samtools)"
-  macs3: "$(get_tool_version macs3)"
-  bedtools: "$(get_tool_version bedtools)"
-  trim_galore: "$(get_tool_version trim_galore)"
-  picard: "$(get_tool_version picard)"
-  deeptools: "$(get_tool_version deeptools)"
-  R: "$(get_tool_version R)"
+  bowtie2: "${versions[bowtie2]}"
+  samtools: "${versions[samtools]}"
+  macs3: "${versions[macs3]}"
+  bedtools: "${versions[bedtools]}"
+  trim_galore: "${versions[trim_galore]}"
+  picard: "${versions[picard]}"
+  deeptools: "${versions[deeptools]}"
+  R: "${versions[R]}"
 
 parameters:
+  peak_mode: "${PEAK_MODE:-legacy}"
   genome: "${GENOME}"
   threads: ${THREADS}
   bowtie2_max_insert: ${BOWTIE2_MAX_INSERT}
@@ -131,6 +151,19 @@ parameters:
   fgsea_padj: "${FGSEA_PADJ:-}"
 EOF
 
+  if [[ "${PEAK_MODE:-legacy}" == idr ]]; then
+    cat >> "$provenance_file" <<EOF
+  idr_threshold: "$PIPELINE_IDR_THRESHOLD"
+  idr_pair_fraction: "$PIPELINE_IDR_PAIR_FRACTION"
+  bg_bin_size: "$PIPELINE_BG_BIN_SIZE"
+  bg_fold: "$PIPELINE_BG_FOLD"
+EOF
+  fi
+  if [[ -n "${PIPELINE_RUN_DIR:-}" ]]; then
+    cp "$provenance_file" "${PIPELINE_RUN_DIR}/provenance.yml"
+    record_event 0 meta "設定 SHA-256" "$config_hash"
+    record_event 0 meta "サンプル SHA-256" "$samples_hash"
+  fi
   echo "  Provenance recorded: ${provenance_file}"
 }
 

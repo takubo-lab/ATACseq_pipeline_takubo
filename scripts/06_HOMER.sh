@@ -21,13 +21,18 @@
 set -euo pipefail
 _cfg="${PIPELINE_CONFIG_FILE:-$(dirname "$0")/../config.sh}"
 source "${_cfg}"
+source "$(dirname "$0")/run_log.sh"
 FORCE="${PIPELINE_FORCE:-false}"
 
-PEAK_DIR="${DIR}/${DIR_PEAKS}"
+PEAK_DIR="${PIPELINE_PEAK_DIR:-${DIR}/${DIR_PEAKS}}"
 EDGE_DIR="${PEAK_DIR}/edgeR"
 HOMER_DIR="${PEAK_DIR}/HOMER"
 BG_BED="${PEAK_DIR}/Peaks_250bp_th0.bed"
 
+if [[ "${PIPELINE_PEAK_MODE:-legacy}" == idr ]]; then
+  BG_BED="${EDGE_DIR}/DAR_tested.bed"
+fi
+record_event 6 param "背景 BED" "$BG_BED"
 mkdir -p "${HOMER_DIR}"
 
 # 背景 BED の確認
@@ -44,7 +49,7 @@ if ! command -v findMotifsGenome.pl &>/dev/null; then
 fi
 
 # HOMER ゲノムのインストール確認
-_homer_bin="$(dirname "$(command -v findMotifsGenome.pl)")"
+_homer_bin="$(dirname "$(realpath "$(command -v findMotifsGenome.pl)")")"
 _homer_genome_dir="${_homer_bin}/../data/genomes/${HOMER_GENOME}"
 if [[ ! -d "${_homer_genome_dir}" ]]; then
   echo "ERROR: HOMER genome '${HOMER_GENOME}' is not installed."
@@ -62,6 +67,7 @@ if [[ ${#tsv_files[@]} -eq 0 ]]; then
   exit 1
 fi
 
+record_params 6 HOMER_FDR HOMER_LFC HOMER_SIZE HOMER_GENOME
 echo "Found ${#tsv_files[@]} edgeR result(s)"
 echo "  FDR threshold  : ${HOMER_FDR}"
 echo "  |logFC| cutoff : ${HOMER_LFC}"
@@ -86,6 +92,8 @@ for tsv in "${tsv_files[@]}"; do
       "${tsv}" \
       | sort -k1,1V -k2,2n \
       > "${UP_BED}"
+  else
+    record_event 6 reuse "$base · up" "$UP_BED"
   fi
   N_UP=$(wc -l < "${UP_BED}")
   echo "  up   DAR: ${N_UP} peaks"
@@ -100,6 +108,8 @@ for tsv in "${tsv_files[@]}"; do
       "${tsv}" \
       | sort -k1,1V -k2,2n \
       > "${DOWN_BED}"
+  else
+    record_event 6 reuse "$base · down" "$DOWN_BED"
   fi
   N_DOWN=$(wc -l < "${DOWN_BED}")
   echo "  down DAR: ${N_DOWN} peaks"
@@ -111,7 +121,7 @@ for tsv in "${tsv_files[@]}"; do
     if [[ "${FORCE}" == "true" ]]; then
       rm -rf "${UP_OUT}"
     fi
-    findMotifsGenome.pl \
+    run_logged 6 findMotifsGenome.pl \
       "${UP_BED}" \
       "${HOMER_GENOME}" \
       "${UP_OUT}/" \
@@ -121,8 +131,10 @@ for tsv in "${tsv_files[@]}"; do
       -mask \
       2>&1 | tail -5
   elif [[ "${N_UP}" -lt 10 ]]; then
+    record_event 6 skip "$base · up" "$N_UP peaks (< 10)"
     echo "  Skipping HOMER (up): too few peaks (${N_UP} < 10)"
   else
+    record_event 6 reuse "$base · up" "$UP_OUT"
     echo "  HOMER (up) result already exists, skipping."
   fi
 
@@ -133,7 +145,7 @@ for tsv in "${tsv_files[@]}"; do
     if [[ "${FORCE}" == "true" ]]; then
       rm -rf "${DOWN_OUT}"
     fi
-    findMotifsGenome.pl \
+    run_logged 6 findMotifsGenome.pl \
       "${DOWN_BED}" \
       "${HOMER_GENOME}" \
       "${DOWN_OUT}/" \
@@ -143,8 +155,10 @@ for tsv in "${tsv_files[@]}"; do
       -mask \
       2>&1 | tail -5
   elif [[ "${N_DOWN}" -lt 10 ]]; then
+    record_event 6 skip "$base · down" "$N_DOWN peaks (< 10)"
     echo "  Skipping HOMER (down): too few peaks (${N_DOWN} < 10)"
   else
+    record_event 6 reuse "$base · down" "$DOWN_OUT"
     echo "  HOMER (down) result already exists, skipping."
   fi
 done

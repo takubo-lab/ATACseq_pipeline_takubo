@@ -178,4 +178,11 @@ summary_tbl <- combined_df %>%
   )
 fwrite(summary_tbl, file.path(results_dir, "peakset_fgsea_summary.tsv"), sep = "\t")
 
+if (nzchar(Sys.getenv("PIPELINE_RUN_DIR"))) {
+  source(file.path(script_dir, "run_log.R"))
+  record_event("8b", "param", c("fgsea", "fgseaMultilevel", "manifest"),
+               c(as.character(packageVersion("fgsea")), "rank=logFC, eps=0", manifest_file))
+  record_event("8b", "result", paste(summary_tbl$comparison, summary_tbl$source),
+               paste0("有意セット ", summary_tbl$significant_sets, " / ", summary_tbl$tested_sets))
+}
 message("Step 8 complete. Results: ", results_dir)

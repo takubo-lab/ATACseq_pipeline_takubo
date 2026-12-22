@@ -17,6 +17,9 @@
 set -euo pipefail
 _cfg="${PIPELINE_CONFIG_FILE:-$(dirname "$0")/../config.sh}"
 source "${_cfg}"
+source "$(dirname "$0")/run_log.sh"
+PICARD_JAR="${PIPELINE_PICARD_JAR:-$PICARD_JAR}"
+TRIM_QUALITY="${TRIM_QUALITY:-20}"
 
 # --- Substep control ---
 # FROM_SUB: ""/"a"=trim+align+dedup  "b"=align+dedup  "c"=deduponly
@@ -33,6 +36,9 @@ if [[ -n "${FROM_SUB}" ]]; then
   echo "  Substep start: ${FROM_SUB}  (skipping substeps before '${FROM_SUB}')"
 fi
 
+if should_run_sub a; then record_params 1a TRIM_QUALITY TRIM_MIN_LENGTH; fi
+if should_run_sub b; then record_params 1b BOWTIE2_INDEX BOWTIE2_MAX_INSERT MAPQ_FILTER FILTER_NFR NFR_MAXFRAG; fi
+if should_run_sub c; then record_params 1c PICARD_JAR MAX_RAM_RECORDS; fi
 mkdir -p "${DIR}/${DIR_TRIMMED}" "${DIR}/${DIR_BAM}"
 
 # --- helpers: samples.tsv から sample 一覧取得 ---
@@ -99,6 +105,7 @@ while IFS=$'\t' read -r sample _group; do
   # --- fastq ファイル検索 ---
   r1_list=( $(find_r1_files "$sample") )
   if [[ ${#r1_list[@]} -eq 0 ]]; then
+    record_event 1 skip "$sample" "R1 FASTQ なし"
     echo "WARNING: No R1 fastq found for sample '${sample}'. Skipping."
     continue
   fi
@@ -108,15 +115,20 @@ while IFS=$'\t' read -r sample _group; do
     echo "[a] Adapter trimming..."
     for r1 in "${r1_list[@]}"; do
       r2=$(r2_from_r1 "$r1")
-      if [[ ! -f "$r2" ]]; then echo "WARNING: R2 not found: ${r2}. Skipping."; continue; fi
+      if [[ ! -f "$r2" ]]; then
+        record_event 1a skip "$sample" "R2 なし · $r2"
+        echo "WARNING: R2 not found: ${r2}. Skipping."
+        continue
+      fi
       trim_r1=$(trimmed_r1_from_r1 "$r1")
       if [[ "${FORCE}" != "true" && -f "$trim_r1" ]]; then
+        record_event 1a reuse "$sample" "$trim_r1"
         echo "  Trimmed exists, skipping: $(basename "$r1")"
       else
         echo "  Trimming: $(basename "$r1") + $(basename "$r2")"
         TRIM_OPTS=(--paired -o "${DIR}/${DIR_TRIMMED}/" -j 4 --quality "${TRIM_QUALITY}")
         [[ -n "${TRIM_MIN_LENGTH:-}" ]] && TRIM_OPTS+=(--length "${TRIM_MIN_LENGTH}")
-        trim_galore "${TRIM_OPTS[@]}" "$r1" "$r2"
+        run_logged 1a trim_galore "${TRIM_OPTS[@]}" "$r1" "$r2"
       fi
     done
   fi
@@ -133,13 +145,14 @@ while IFS=$'\t' read -r sample _group; do
       [[ -f "$tr1" && -f "$tr2" ]] && trim_r1_files+=("$tr1") && trim_r2_files+=("$tr2")
     done
     if [[ ${#trim_r1_files[@]} -eq 0 ]]; then
+      record_event 1b skip "$sample" "トリミング済み FASTQ なし"
       echo "WARNING: No trimmed files found for ${sample}. Run substep a first (or check fastq names)."
     else
       echo "[b] Aligning with bowtie2 (${#trim_r1_files[@]} lane(s))..."
       R1_ARG=$(printf ',%s' "${trim_r1_files[@]}"); R1_ARG="${R1_ARG:1}"
       R2_ARG=$(printf ',%s' "${trim_r2_files[@]}"); R2_ARG="${R2_ARG:1}"
       RAW_BAM="${DIR}/${DIR_BAM}/${sample}.raw.bam"
-      bowtie2 \
+      run_logged 1b bowtie2 \
         --very-sensitive \
         -1 "${R1_ARG}" -2 "${R2_ARG}" \
         --no-mixed --no-discordant --phred33 \
@@ -148,7 +161,7 @@ while IFS=$'\t' read -r sample _group; do
         -p "${THREADS}" \
         --rg-id "${sample}" --rg "SM:${sample}" --rg "PL:ILLUMINA" --rg "LB:${sample}" \
         --met-file "${DIR}/${DIR_BAM}/${sample}_bowtie2.log" | \
-        samtools sort -@ "${THREADS}" -o "${RAW_BAM}"
+        run_logged 1b samtools sort -@ "${THREADS}" -o "${RAW_BAM}"
       samtools index -@ "${THREADS}" "${RAW_BAM}"
 
       echo "  Filtering reads (standard chromosomes, proper pairs)..."
@@ -156,15 +169,15 @@ while IFS=$'\t' read -r sample _group; do
       MAPQ_OPT=()
       [[ "${MAPQ_FILTER:-0}" -gt 0 ]] && MAPQ_OPT=(-q "${MAPQ_FILTER}")
       if [[ "${FILTER_NFR}" == "true" ]]; then
-        samtools view -@ "${THREADS}" -b -f 3 "${MAPQ_OPT[@]}" "${RAW_BAM}" "${STANDARD_CHR[@]}" | \
-          samtools view -b -@ "${THREADS}" -e "tlen >= 10 && tlen <= ${NFR_MAXFRAG}" \
+        run_logged 1b samtools view -@ "${THREADS}" -b -f 3 "${MAPQ_OPT[@]}" "${RAW_BAM}" "${STANDARD_CHR[@]}" | \
+          run_logged 1b samtools view -b -@ "${THREADS}" -e "tlen >= 10 && tlen <= ${NFR_MAXFRAG}" \
           > "${FILT_BAM}"
       else
-        samtools view -@ "${THREADS}" -b -f 3 "${MAPQ_OPT[@]}" "${RAW_BAM}" "${STANDARD_CHR[@]}" \
+        run_logged 1b samtools view -@ "${THREADS}" -b -f 3 "${MAPQ_OPT[@]}" "${RAW_BAM}" "${STANDARD_CHR[@]}" \
           > "${FILT_BAM}"
       fi
       FILT_SORTED="${DIR}/${DIR_BAM}/${sample}.noMT.filt.sorted.bam"
-      samtools sort -@ "${THREADS}" -o "${FILT_SORTED}" "${FILT_BAM}"
+      run_logged 1b samtools sort -@ "${THREADS}" -o "${FILT_SORTED}" "${FILT_BAM}"
       samtools index -@ "${THREADS}" "${FILT_SORTED}"
       rm -f "${FILT_BAM}" "${RAW_BAM}" "${RAW_BAM}.bai"
     fi
@@ -174,11 +187,12 @@ while IFS=$'\t' read -r sample _group; do
   if should_run_sub c; then
     FILT_SORTED="${DIR}/${DIR_BAM}/${sample}.noMT.filt.sorted.bam"
     if [[ ! -f "${FILT_SORTED}" ]]; then
+      record_event 1c skip "$sample" "入力 BAM なし"
       echo "WARNING: ${FILT_SORTED} not found. Run substep b first."
     else
       echo "[c] Removing duplicates with Picard..."
       BAM_FILE="${DIR}/${DIR_BAM}/${sample}.noDup.noMT.filt.sorted.bam"
-      java -jar "${PICARD_JAR}" MarkDuplicates \
+      run_logged 1c java -jar "${PICARD_JAR}" MarkDuplicates \
         REMOVE_DUPLICATES=true \
         MAX_RECORDS_IN_RAM="${MAX_RAM_RECORDS}" \
         ASSUME_SORT_ORDER=coordinate \
@@ -188,7 +202,8 @@ while IFS=$'\t' read -r sample _group; do
         VALIDATION_STRINGENCY=LENIENT
       samtools index -@ "${THREADS}" "${BAM_FILE}"
       rm -f "${FILT_SORTED}" "${FILT_SORTED}.bai"
-      READS=$(samtools view -c "${BAM_FILE}")
+      READS=$(run_logged 1c samtools view -c "${BAM_FILE}")
+      record_event 1c result "$sample" "$READS reads"
       echo "  Final read count (${sample}): ${READS}"
     fi
   fi

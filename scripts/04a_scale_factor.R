@@ -34,8 +34,9 @@ merged_bam_dir <- Sys.getenv("PIPELINE_MERGED_BAM_DIR", unset = file.path(dir_pr
 BPPARAM <- MulticoreParam(n_threads)
 
 # --- ピークファイル読み込み ---
-peak_bed <- file.path(peak_dir, "Peaks_250bp_th0.bed")
-if (!file.exists(peak_bed)) {
+idr_mode <- Sys.getenv("PIPELINE_PEAK_MODE", "legacy") == "idr"
+peak_bed <- file.path(peak_dir, if (idr_mode) "Master.bed" else "Peaks_250bp_th0.bed")
+if (!idr_mode && !file.exists(peak_bed)) {
   # フィルタ前のファイルを試みる
   peak_bed <- file.path(peak_dir, "Peak_250bp_noBL.bed")
 }
@@ -43,20 +44,23 @@ stopifnot(file.exists(peak_bed))
 
 peaks_dt <- fread(peak_bed, sep = "\t", header = FALSE, select = 1:3,
                   col.names = c("chrom", "start", "end"))
-all.peaks <- GRanges(peaks_dt)
+all.peaks <- makeGRangesFromDataFrame(peaks_dt, starts.in.df.are.0based = idr_mode)
 message("Peaks for scale factor computation: ", length(all.peaks))
 
 # --- ブラックリスト読み込み ---
 blacklist <- GRanges()
 if (nzchar(blacklist_path) && file.exists(blacklist_path)) {
   bl_dt <- fread(blacklist_path, select = 1:3, col.names = c("chrom", "start", "end"))
-  bl_dt[start == 0L, start := 1L]
-  blacklist <- GRanges(bl_dt)
+  if (!idr_mode) bl_dt[start == 0L, start := 1L]
+  blacklist <- makeGRangesFromDataFrame(bl_dt, starts.in.df.are.0based = idr_mode)
 }
 
 # --- MergedBAM グループ一覧 ---
 samples_df <- read.table(samples_tsv, header = TRUE, sep = "\t",
-                         comment.char = "#", stringsAsFactors = FALSE)
+                         comment.char = "#", stringsAsFactors = FALSE,
+                         colClasses = if (idr_mode) "character" else NA,
+                         na.strings = if (idr_mode) character() else "NA",
+                         quote = if (idr_mode) "" else "\"'")
 colnames(samples_df) <- c("sample_name", "group")
 groups <- unique(samples_df$group)
 message("Groups: ", paste(groups, collapse = ", "))
@@ -74,6 +78,7 @@ message("Counting reads in peaks per group...")
 is_human <- any(grepl("hg|human|GRCh", Sys.getenv("PIPELINE_GENOME", "hg38")))
 chrom_numbers <- if (is_human) c(1:22, "X") else c(1:19, "X")
 standard_chr <- paste0("chr", chrom_numbers)
+if (idr_mode) standard_chr <- strsplit(Sys.getenv("PIPELINE_CHROMS"), ",", fixed = TRUE)[[1]]
 
 param <- readParam(
   max.frag = 1000,
@@ -111,3 +116,9 @@ out_tsv <- file.path(peak_dir, "scale_factors.tsv")
 sf_df <- data.frame(group = groups, scale_factor = round(scale_factors, 6))
 write.table(sf_df, out_tsv, sep = "\t", quote = FALSE, row.names = FALSE)
 message("Scale factors saved: ", out_tsv)
+if (nzchar(Sys.getenv("PIPELINE_RUN_DIR"))) {
+  source(file.path(Sys.getenv("PIPELINE_ROOT"), "scripts", "run_log.R"))
+  record_event("4b", "param", c("ピーク BED", "基準グループ", "csaw::regionCounts"),
+               c(peak_bed, groups[1], paste0("pe=", param$pe, ", max.frag=", param$max.frag)))
+  record_event("4b", "result", groups, paste0("scale_factor=", sf_df$scale_factor))
+}
