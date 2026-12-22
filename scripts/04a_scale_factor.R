@@ -1,24 +1,9 @@
 #!/usr/bin/env Rscript
-# =============================================================================
-#  Step 4a: Scale Factor Computation (called by 04_scale_deeptools.sh)
-#
-#  処理内容:
-#    - グループごとの MergedBAM のピーク内リード数を csaw でカウント
-#    - 先頭グループ (samples.tsv の出現順) を基準 (scale_factor=1.0) に正規化
-#    - scale_factors.tsv を出力
-#
-#  環境変数:
-#    PIPELINE_DIR, PIPELINE_SAMPLES, PIPELINE_BLACKLIST,
-#    PIPELINE_THREADS, PIPELINE_PEAK_DIR, PIPELINE_MERGED_BAM_DIR
-#
-#  出力:
-#    Peak_nomodel/scale_factors.tsv  (group <TAB> scale_factor)
-# =============================================================================
+# Step 4b. 群別・サンプル別とも同じピーク集合、先頭群のピーク CPM を使う。
+# 群別の scale_factors.tsv は 2 列のまま維持する。
 suppressPackageStartupMessages({
   library(GenomicRanges)
   library(csaw)
-  library(edgeR)
-  library(tidyverse)
   library(data.table)
   library(BiocParallel)
 })
@@ -32,6 +17,10 @@ peak_dir       <- Sys.getenv("PIPELINE_PEAK_DIR",    unset = file.path(dir_proj,
 merged_bam_dir <- Sys.getenv("PIPELINE_MERGED_BAM_DIR", unset = file.path(dir_proj, "MergedBAM"))
 
 BPPARAM <- MulticoreParam(n_threads)
+record_event <- function(...) invisible(NULL)
+if (nzchar(Sys.getenv("PIPELINE_RUN_DIR"))) {
+  source(file.path(Sys.getenv("PIPELINE_ROOT"), "scripts", "run_log.R"))
+}
 
 # --- ピークファイル読み込み ---
 idr_mode <- Sys.getenv("PIPELINE_PEAK_MODE", "legacy") == "idr"
@@ -40,7 +29,7 @@ if (!idr_mode && !file.exists(peak_bed)) {
   # フィルタ前のファイルを試みる
   peak_bed <- file.path(peak_dir, "Peak_250bp_noBL.bed")
 }
-stopifnot(file.exists(peak_bed))
+if (!file.exists(peak_bed) || !file.size(peak_bed)) stop("Missing or empty peak BED: ", peak_bed)
 
 peaks_dt <- fread(peak_bed, sep = "\t", header = FALSE, select = 1:3,
                   col.names = c("chrom", "start", "end"))
@@ -57,24 +46,14 @@ if (nzchar(blacklist_path) && file.exists(blacklist_path)) {
 
 # --- MergedBAM グループ一覧 ---
 samples_df <- read.table(samples_tsv, header = TRUE, sep = "\t",
-                         comment.char = "#", stringsAsFactors = FALSE,
-                         colClasses = if (idr_mode) "character" else NA,
-                         na.strings = if (idr_mode) character() else "NA",
-                         quote = if (idr_mode) "" else "\"'")
-colnames(samples_df) <- c("sample_name", "group")
+                         comment.char = "#", colClasses = "character",
+                         na.strings = character(), quote = "")
+if (!identical(names(samples_df), c("sample_name", "group")) || !nrow(samples_df) ||
+    anyDuplicated(samples_df$sample_name)) stop("Invalid samples.tsv")
 groups <- unique(samples_df$group)
-message("Groups: ", paste(groups, collapse = ", "))
-
-bam_files <- file.path(merged_bam_dir,
-  paste0(groups, ".noBL.filtered.sorted.bam"))
-
-missing <- bam_files[!file.exists(bam_files)]
-if (length(missing) > 0) {
-  stop("Merged BAM files not found:\n", paste(missing, collapse = "\n"))
-}
+sample_bam_dir <- Sys.getenv("PIPELINE_SAMPLE_BAM_DIR")
 
 # --- csaw カウント ---
-message("Counting reads in peaks per group...")
 is_human <- any(grepl("hg|human|GRCh", Sys.getenv("PIPELINE_GENOME", "hg38")))
 chrom_numbers <- if (is_human) c(1:22, "X") else c(1:19, "X")
 standard_chr <- paste0("chr", chrom_numbers)
@@ -87,38 +66,66 @@ param <- readParam(
   restrict = standard_chr
 )
 
-peak.counts <- regionCounts(bam_files, all.peaks, param = param, BPPARAM = BPPARAM)
-count_mat <- peak.counts@assays@data$counts
-
-# --- 全リード数 (ピーク内) ---
-peak_reads <- colSums(count_mat)
-
-# --- 全リード数 (BAM 全体: samtools view -c) ---
-message("Counting total mapped reads per group BAM...")
-total_reads <- sapply(bam_files, function(bam) {
-  as.numeric(system(paste("samtools view -c", shQuote(bam)), intern = TRUE))
-})
-
-# --- スケールファクター算出 ---
-# CPM (= peak_reads / total_reads * 1e6)
-# スケールファクター = CPM[ref] / CPM[i]  →  先頭グループが基準 (= 1.0)
-cpm_per_group <- peak_reads / total_reads * 1e6
-scale_factors  <- cpm_per_group[1] / cpm_per_group
-
-message("Scale factors:")
-for (i in seq_along(groups)) {
-  message(sprintf("  %-20s  total_reads=%d  peak_reads=%d  scale=%.6f",
-                  groups[i], total_reads[i], peak_reads[i], scale_factors[i]))
+# csaw は paired-end のフラグメントを領域ごとに数える。分母は従来どおり
+# blacklist 除去後の BAM の alignment 数。重なるピークはそれぞれに加算する。
+peak_stats <- function(bams, ids, reference_cpm = NULL) {
+  if (!all(file.exists(bams))) stop("Missing BAM: ", paste(bams[!file.exists(bams)], collapse = ", "))
+  counted <- regionCounts(bams, all.peaks, param = param, BPPARAM = BPPARAM)
+  peak_count <- colSums(SummarizedExperiment::assay(counted, "counts"))
+  total_reads <- vapply(bams, function(path) {
+    n <- system2("samtools", c("view", "-c", shQuote(path)), stdout = TRUE)
+    if (length(n) != 1L || !is.null(attr(n, "status"))) stop("samtools view failed: ", path)
+    as.numeric(n)
+  }, numeric(1), USE.NAMES = FALSE)
+  invalid <- !is.finite(total_reads) | total_reads <= 0 | !is.finite(peak_count) | peak_count <= 0
+  if (any(invalid)) {
+    record_event("4b", "warning", ids[invalid], "総リード数またはピーク内カウントが 0 または無効")
+    stop("Cannot scale bigWig. Empty BAM or no reads in peaks: ", paste(ids[invalid], collapse = ", "))
+  }
+  peak_cpm <- peak_count / total_reads * 1e6
+  if (is.null(reference_cpm)) reference_cpm <- peak_cpm[1]
+  scale_factor <- round(reference_cpm / peak_cpm, 6)
+  if (any(!is.finite(scale_factor) | scale_factor <= 0)) stop("Invalid bigWig scale factor")
+  data.frame(scale_factor, peak_count, total_reads, peak_cpm, row.names = NULL)
 }
 
-# --- TSV 出力 ---
+group_bams <- file.path(merged_bam_dir, paste0(groups, ".noBL.filtered.sorted.bam"))
+group_stats <- peak_stats(group_bams, groups)
+message("Reference group: ", groups[1])
+for (i in seq_along(groups)) {
+  message(sprintf("  %-20s  total_reads=%.0f  peak_count=%.0f  scale=%.6f",
+                  groups[i], group_stats$total_reads[i], group_stats$peak_count[i],
+                  group_stats$scale_factor[i]))
+}
+
+if (nzchar(sample_bam_dir)) {
+  ids <- samples_df$sample_name
+  bams <- file.path(sample_bam_dir, paste0(ids, ".bam"))
+  stats <- peak_stats(bams, ids, group_stats$peak_cpm[1])
+  for (i in seq_along(groups)) {
+    rows <- samples_df$group == groups[i]
+    if (sum(stats$total_reads[rows]) != group_stats$total_reads[i] ||
+        sum(stats$peak_count[rows]) != group_stats$peak_count[i]) {
+      note <- "群別 BAM の集計と個別の合計が一致しません。入力 BAM、マージ結果、リード名の重複を確認してください。"
+      record_event("4b", "warning", groups[i], note)
+      warning(groups[i], " · ", note)
+    }
+  }
+  sample_table <- data.frame(sample_name = ids, scale_factor = stats$scale_factor,
+                             group = samples_df$group, peak_count = stats$peak_count,
+                             total_reads = stats$total_reads, peak_cpm = stats$peak_cpm,
+                             reference_group = groups[1], reference_peak_cpm = group_stats$peak_cpm[1])
+  fwrite(sample_table, file.path(peak_dir, "sample_scale_factors.tsv"), sep = "\t", quote = FALSE)
+}
+
 out_tsv <- file.path(peak_dir, "scale_factors.tsv")
-sf_df <- data.frame(group = groups, scale_factor = round(scale_factors, 6))
-write.table(sf_df, out_tsv, sep = "\t", quote = FALSE, row.names = FALSE)
-message("Scale factors saved: ", out_tsv)
+write.table(data.frame(group = groups, scale_factor = group_stats$scale_factor),
+            out_tsv, sep = "\t", quote = FALSE, row.names = FALSE)
 if (nzchar(Sys.getenv("PIPELINE_RUN_DIR"))) {
-  source(file.path(Sys.getenv("PIPELINE_ROOT"), "scripts", "run_log.R"))
-  record_event("4b", "param", c("ピーク BED", "基準グループ", "csaw::regionCounts"),
-               c(peak_bed, groups[1], paste0("pe=", param$pe, ", max.frag=", param$max.frag)))
-  record_event("4b", "result", groups, paste0("scale_factor=", sf_df$scale_factor))
+  record_event("4b", "param", c("ピーク BED", "基準グループ", "基準ピーク CPM", "csaw::regionCounts"),
+               c(peak_bed, groups[1], group_stats$peak_cpm[1],
+                 paste0("pe=", param$pe, ", max.frag=", param$max.frag)))
+  record_event("4b", "result", paste("群", groups),
+               with(group_stats, paste0("ピーク内 ", peak_count, " · 総リード ", total_reads,
+                                        " · scale_factor=", scale_factor)))
 }

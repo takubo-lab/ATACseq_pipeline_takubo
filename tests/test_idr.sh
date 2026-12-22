@@ -14,6 +14,9 @@ cat >> "$cfg" <<'CONFIG'
 BLACKLIST="$DIR/empty-regions.bed"
 THREADS=1
 MACS3_ENV=""
+# The synthetic genome is almost entirely signal. Leave some reads outside
+# Master peaks so an unscaled CPM track would fail the bigWig comparison.
+BG_FOLD=12
 CONFIG
 p="$project/Peak_nomodel/idr"
 run() {
@@ -33,7 +36,11 @@ echo 'PEAK_LOGCPM_THRESHOLD="none"' >> "$cfg"
 run --steps 3b
 cp "$project/Peak_nomodel/PeakCounts_th0.txt" "$work/old.tsv"
 
-run --peak-mode idr --steps 2,3,5
+run --peak-mode idr --steps 2,3,4,5
+python3 -B tests/check_bigwig.py "$project" idr
+test ! -e "$project/bw_for_deeptools/samples"
+grep -q 'サンプル別 bigWig の補正係数' "$report"
+cmp "$p/sample_scale_factors.tsv" "$(dirname "$report")/sample_scale_factors.tsv"
 grep -q 'UpSet' "$report"
 test "$(wc -l < "$p/idr_pairs.tsv")" -eq 7
 test -s "$p/edgeR/DAR_tested.bed"

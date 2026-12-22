@@ -3,7 +3,7 @@
 ペアエンド ATAC-seq データの全工程を自動化するパイプラインです。  
 Trim → Align → Peak Call → Peak Count → Scale/BigWig → DAR → HOMER → PCA → peak-set enrichment の順に実行します。
 
-**v1.1.0** では、従来方式と群別 IDR を使う方式を起動時に選べます。[選択方法](#ピークの選択方法)・[実行ログ](#実行ログの読み方)・[変更履歴](CHANGELOG.md)
+**v1.2.0** では [群別とサンプル別の bigWig](#群別とサンプル別の-bigwig) を共通のピーク集合で補正して保存します。従来方式と群別 IDR を起動時に選べます。[選択方法](#ピークの選択方法)・[実行ログ](#実行ログの読み方)・[変更履歴](CHANGELOG.md)
 
 ## パイプライン概要
 
@@ -12,7 +12,7 @@ Trim → Align → Peak Call → Peak Count → Scale/BigWig → DAR → HOMER �
 | 1 | `scripts/01_mapping.sh` | trim_galore → bowtie2 → picard (トリミング・アライメント・重複除去) |
 | 2 | `scripts/02_peakcall.sh` | MACS3 → 250bp 固定長ピーク |
 | 3 | `scripts/03_peak_counts.R` | csaw カウント → 閾値フィルタ |
-| 4 | `scripts/04_scale_deeptools.sh` | BAM マージ → scale factor → bigWig |
+| 4 | `scripts/04_scale_deeptools.sh` | BAM マージ → ピーク補正 → 群別・サンプル別 bigWig |
 | 5 | `scripts/05_DAR_edgeR.R` | DAR 検出 (edgeR LRT) |
 | 6 | `scripts/06_HOMER.sh` | HOMER モチーフ解析 |
 | 7 | `scripts/07_PCA_plots.R` | PCA・相関ヒートマップ・Venn 図 |
@@ -109,7 +109,7 @@ bash run_pipeline.sh --version
 
 ## ピークの選択方法
 
-新規プロジェクトでは起動時に `1` または `2` を選びます。**以前の設定ファイルに `PEAK_MODE` がなければ従来どおり実行**します。既存プロジェクトでも `--peak-mode ask` を付けると選択画面が出ます。
+新規プロジェクトでは起動時に `1` または `2` を選びます。**以前の設定ファイルに `PEAK_MODE` がなければ従来のピーク選択方式で実行**します。既存プロジェクトでも `--peak-mode ask` を付けると選択画面が出ます。
 
 | 選択 | Step 3 でのピーク採用 | 主な用途 |
 |---|---|---|
@@ -197,6 +197,48 @@ Step 1 の BAM は共通です。`idr` では `Peak_nomodel`、`MergedBAM`、`bw
 | 閾値変更後、既存の下流出力も更新 | `./run_pipeline.sh --peak-mode idr --from 3b --force` |
 
 `--force` は選択した方式の既存出力を上書きします。Step 3b はキャッシュを使います。BAM の内容を入れ替えた場合は Step 2 から再計算してください。Step 8 まで実行するには外部 BED の準備も必要です。
+
+---
+
+## 群別とサンプル別の bigWig
+
+Step 4 では `samples.tsv` の各群をマージしたトラックと、生物学的反復ごとのトラックを保存します。既定値は `WRITE_SAMPLE_BIGWIG=true` です。旧設定で未指定の場合にも個別版を追加します。群別だけでよい場合はプロジェクトの `config.sh` で `WRITE_SAMPLE_BIGWIG=false` に設定してください。既存の個別ファイルは削除しません。
+
+| IDR モードでの出力先 | 内容 |
+|---|---|
+| `bw_for_deeptools/idr/{group}.bw` | 従来の群別 bigWig |
+| `bw_for_deeptools/idr/samples/{sample_name}.bw` | 個別の bigWig。群と同名でも別ファイル |
+| `Peak_nomodel/idr/scale_factors.tsv` | 従来の群名・補正係数の 2 列 |
+| `Peak_nomodel/idr/sample_scale_factors.tsv` | サンプル名、補正係数、群名、ピーク内カウント、総リード数、ピーク CPM、基準群とそのピーク CPM |
+
+`legacy` の出力先は上記のパスから `idr/` を外した場所です。Step 4 の実行ログにも使用した係数表を保存し、HTML にサンプルごとの計算結果を表示します。
+
+### 補正の計算
+
+群別と個別の両方で、**サンプル表の先頭に登場する群のマージ済み BAM** を基準にします。先頭サンプルの係数が 1 になるとは限りません。
+
+1. blacklist 除去後の各 BAM について、`csaw::regionCounts` で共通のピーク集合に入ったフラグメント数を領域ごとに数え、合計します。`idr` は `Master.bed`、`legacy` は `Peaks_250bp_th0.bed`（未作成時は `Peak_250bp_noBL.bed`）を使います。
+2. `ピーク CPM = ピーク内カウント合計 ÷ 総リード数 × 1,000,000` とします。分母は同じ BAM の `samtools view -c` で得たアライメント数です。重なるピークはそれぞれに加算するため、ユニークなフラグメントの割合とは異なります。
+3. `補正係数 = 基準群のピーク CPM ÷ 対象 BAM のピーク CPM` を小数点以下 6 桁に丸め、[bamCoverage](https://deeptools.readthedocs.io/en/latest/content/tools/bamCoverage.html) の `--normalizeUsing CPM` と `--scaleFactor` を併用します。`--blackListFileName`、`--ignoreDuplicates`、`--centerReads`、ビン幅は群別と個別で共通です。
+
+この補正はピーク内のシグナルに基づいてトラック全体の表示倍率をそろえます。ピーク外の背景も同じ倍率で変わるため、背景の差し引きやシグナル対背景比の改善は行いません。ピーク CPM が低い試料は背景も強く表示されるので、補正係数と元データの品質を併せて確認してください。総リード数またはピーク内カウントが 0 の場合は計算を停止します。
+
+### 既存プロジェクトへの追加
+
+```bash
+# IDR で Step 3 が完了済み。群別 BAM が未作成ならここから
+./run_pipeline.sh --config /path/to/project/config.sh --peak-mode idr --steps 4
+
+# 群別 BAM が既にある場合。係数を計算し、個別版を追加
+./run_pipeline.sh --config /path/to/project/config.sh --peak-mode idr --steps 4b
+
+# 係数を再利用して、ビン幅変更後の bigWig を再作成
+./run_pipeline.sh --config /path/to/project/config.sh --peak-mode idr --steps 4c --force
+```
+
+既存の bigWig は `--force` を付けるまで再利用します。ピーク集合を変更した場合は `--steps 4b --force` で係数とトラックを更新してください。BAM や blacklist を変更した場合は上流から再解析し、群別 BAM も作り直してください。
+
+Step 4b では、blacklist 除去後の個別 BAM とインデックスを `MergedBAM/idr/` の一時ディレクトリに作ります。個別 BAM の合計サイズ程度の空き容量を確保してください。一時ファイルは Step 4 終了時に削除します。Step 4c からの再開時は、サンプル表・BED・係数表の内容、および BAM のサイズと更新時刻を `sample_scale_factors.tsv.inputs` に照合します。
 
 ---
 
@@ -307,7 +349,7 @@ ATACseq_pipeline_takubo/
 │   ├── 01_mapping.sh           # Step 1: trim_galore → bowtie2 → picard
 │   ├── 02_peakcall.sh          # Step 2: MACS3 → 250bp 固定長ピーク
 │   ├── 03_peak_counts.R        # Step 3: csaw カウント → 閾値フィルタ
-│   ├── 04_scale_deeptools.sh   # Step 4: BAM マージ → scale factor → bigWig
+│   ├── 04_scale_deeptools.sh   # Step 4: BAM マージ → ピーク補正 → 群別・サンプル別 bigWig
 │   ├── 04a_scale_factor.R      #         (scale factor 計算 R スクリプト)
 │   ├── 05_DAR_edgeR.R          # Step 5: DAR 検出 (edgeR LRT)
 │   ├── 06_HOMER.sh             # Step 6: HOMER モチーフ解析
@@ -503,8 +545,8 @@ MACS3_ENV="$HOME/venvs/venv_macs3/bin/activate"
 | `3a` | csaw カウント + aveLogCPM ヒストグラム出力 （`legacy` で閾値未設定時は一時停止） |
 | `3b` | 閾値フィルタ → ピーク BED / カウント行列出力 |
 | `4a` | グループごと BAM マージ + blacklist 除去 |
-| `4b` | スケールファクター算出 (`04a_scale_factor.R`) |
-| `4c` | bamCoverage → bigWig 生成 (CPM + scale factor) |
+| `4b` | 群別・個別のスケールファクター算出 (`04a_scale_factor.R`) |
+| `4c` | bamCoverage → 群別・個別の bigWig 生成（CPM × 補正係数） |
 | `5` | DAR 検出 (edgeR LRT、全ペアワイズ比較) |
 | `6` | HOMER findMotifsGenome.pl (up/down DAR 別) |
 | `7` | PCA / 相関ヒートマップ / 散布図 / Venn 図 |
@@ -520,7 +562,7 @@ MACS3_ENV="$HOME/venvs/venv_macs3/bin/activate"
 | `SUMMIT_HALFWIDTH` を変更した | `./run_pipeline.sh --from 2b` |
 | `MACS3_PVALUE` を変更した | `./run_pipeline.sh --from 2a` |
 | 閾値ヒストグラムを確認後に `PEAK_LOGCPM_THRESHOLD` を設定 | `./run_pipeline.sh --from 3b` |
-| `BINSIZE` (bigWig) を変更した | `./run_pipeline.sh --from 4c` |
+| `BINSIZE` (bigWig) を変更した | `./run_pipeline.sh --steps 4c --force` |
 | `DAR_FDR` / `DAR_LFC` を変更した | `./run_pipeline.sh --steps 5,6,7` |
 | HOMER 設定を変更した | `./run_pipeline.sh --steps 6` |
 | PCA だけやり直したい | `./run_pipeline.sh --steps 7` |
@@ -574,6 +616,7 @@ python3 -B tests/test_idr_candidates.py
 Rscript --vanilla tests/test_idr_selection.R
 bash tests/test_run_log.sh
 bash tests/test_idr.sh
+bash tests/test_sample_bigwig.sh
 ```
 
 IDR の統合テストには上記の専用環境、または `IDR_BIN=/path/to/idr bash tests/test_idr.sh` が必要です。合成データで旧設定の互換性、全体にない候補の採用、重複ペアの扱い、閾値変更時に DAR 入力と検定対象が変わらないことを確認します。実試料での感度・特異度は別途評価してください。
@@ -730,10 +773,11 @@ SUMMIT_HALFWIDTH=500
 | `IDR_THRESHOLD` / `IDR_PAIR_FRACTION` | `idr` の global IDR 上限と必要ペア割合 | `0.05` / `0.5` |
 | `PEAK_LOGCPM_THRESHOLD` | `legacy` の aveLogCPM フィルタ閾値 (`""` / 数値 / `"auto"` / `"none"`) | `""` |
 
-### Step 4: Deeptools
+### Step 4: deepTools
 
 | 変数 | 説明 | デフォルト |
 |---|---|---|
+| `WRITE_SAMPLE_BIGWIG` | 群別に加えてサンプル別 bigWig を出力 | `true` |
 | `BINSIZE` | bigWig ビンサイズ (bp) | `25` |
 
 ### Step 5: DAR 検出
@@ -766,9 +810,11 @@ SUMMIT_HALFWIDTH=500
 | `Peak_nomodel/Peaks_250bp_th0.bed` | 閾値フィルタ後ピーク |
 | `Peak_nomodel/PeakCounts_th0.txt` | フィルタ後カウント行列 |
 | `Peak_nomodel/scale_factors.tsv` | グループ別スケールファクター |
+| `Peak_nomodel/sample_scale_factors.tsv` | サンプル別のピーク内カウントと補正係数 |
 | `Peak_nomodel/edgeR/{A}_vs_{B}_DA_edgeR_Results.tsv` | DAR 結果テーブル |
 | `Peak_nomodel/edgeR/{A}_vs_{B}_edgeR_volcano.png` | ボルケーノプロット |
-| `bw_for_deeptools/{group}.bw` | スケール補正 bigWig |
+| `bw_for_deeptools/{group}.bw` | 群別のピーク補正 bigWig |
+| `bw_for_deeptools/samples/{sample_name}.bw` | サンプル別のピーク補正 bigWig |
 | `Plots/PCA_PC1_PC2.png` 等 | PCA・相関ヒートマップ・Venn 図 |
 | `Peak_nomodel/edgeR/filter_sensitivity.tsv` | 低カウント除外の感度分析 |
 | `logs/run_{日時}_{ID}/report.html` | 実行ごとのレポート |

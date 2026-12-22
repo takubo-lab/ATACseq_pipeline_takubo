@@ -30,7 +30,7 @@ with (project / "samples.tsv").open("a") as sheet:
                         n += 35
                     for j in range(n):
                         for flag, offset, mate, size in [(99, 0, 90, 120), (147, 90, 0, -120)]:
-                            sam.write(f"f{i}_{j}\t{flag}\tchr1\t{pos+j+offset}\t60\t30M\t=\t"
+                            sam.write(f"{sample}_f{i}_{j}\t{flag}\tchr1\t{pos+j+offset}\t60\t30M\t=\t"
                                       f"{pos+j+mate}\t{size}\t{'A'*30}\t{'I'*30}\n")
                 sam.close()
                 assert sort.wait() == 0

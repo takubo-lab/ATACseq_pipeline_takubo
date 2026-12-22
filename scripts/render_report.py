@@ -106,6 +106,21 @@ def idr_report(directory):
     return "".join(out)
 
 
+def bigwig_report(directory):
+    rows = read_tsv(directory / "sample_scale_factors.tsv")
+    if not rows:
+        return ""
+    reference = escape(rows[0]["reference_group"])
+    heading = f"<h3>サンプル別 bigWig の補正係数</h3><p>基準群 <b>{reference}</b> のピーク CPM を各サンプルのピーク CPM で割り、通常の CPM に掛けます。</p>"
+    stats = table(["サンプル", "群", "ピーク内カウント", "総リード数", "ピーク CPM", "補正係数"],
+                  [(r["sample_name"], r["group"], f'{float(r["peak_count"]):,.0f}',
+                    f'{float(r["total_reads"]):,.0f}', f'{float(r["peak_cpm"]):,.2f}',
+                    r["scale_factor"]) for r in rows])
+    return (heading + stats +
+            '<p><a href="sample_scale_factors.tsv">個別の係数 TSV</a>　'
+            '<a href="scale_factors.tsv">群別の係数 TSV</a></p>')
+
+
 def render_step(directory, step, events):
     rows = [r for r in events if r["step"].startswith(step)]
     start = rows[0]
@@ -119,6 +134,8 @@ def render_step(directory, step, events):
     html = [f'<section id="step{escape(step)}"><h2><span>{escape(label)}</span> {escape(start["name"])}</h2>',
             f'<p>{state}　{start["time"][11:19]} – {end["time"][11:19]}　'
             f'所要 {timing(start["time"], end["time"])}　終了コード {escape(end["value"])}</p>']
+    if step == "4":
+        html.append(bigwig_report(directory))
     if results:
         html.append(table(["工程", "区分", "項目", "内容"], results))
     if step == "3":

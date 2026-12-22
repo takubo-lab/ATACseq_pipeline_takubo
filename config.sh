@@ -148,6 +148,7 @@ PEAK_LOGCPM_THRESHOLD=""
 #  STEP 4 — SCALE FACTORS & DEEPTOOLS
 # =============================================================================
 BINSIZE=25                # bigWig ビンサイズ (bp)
+WRITE_SAMPLE_BIGWIG=true  # 群別に加えて各サンプルのピーク補正 bigWig を出力
 
 # =============================================================================
 #  STEP 5 — DAR DETECTION (edgeR)

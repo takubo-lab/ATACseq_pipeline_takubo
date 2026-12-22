@@ -23,7 +23,7 @@
 #  3b: 閾値フィルタ → BED / カウント行列出力
 #  4a: グループごと BAM マージ + blacklist 除去
 #  4b: スケールファクター算出 (R)
-#  4c: bamCoverage → bigWig 生成
+#  4c: bamCoverage → 群別・サンプル別のピーク補正 bigWig
 #  5 : DAR 検出 (edgeR LRT)
 #  6 : HOMER モチーフ解析
 #  7 : PCA・可視化
@@ -179,6 +179,7 @@ case "$PEAK_MODE" in
   *) echo "ERROR: --peak-mode must be legacy, idr or ask"; exit 2 ;;
 esac
 export PIPELINE_PEAK_MODE="$PEAK_MODE"
+: "${WRITE_SAMPLE_BIGWIG:=true}"
 # Conda の R が未初期化の renv を自動取得するのを防ぐ。明示設定は優先する。
 if [[ "$current_env" == "$EXPECTED_ENV" && ! -d "${PIPELINE_ROOT}/renv/library" ]]; then
   export RENV_CONFIG_AUTOLOADER_ENABLED="${RENV_CONFIG_AUTOLOADER_ENABLED:-FALSE}"
@@ -324,6 +325,10 @@ if should_run 2 || should_run 4 || should_run 8; then
 fi
 if should_run 2 || should_run 4; then
   check_tool samtools
+fi
+
+if should_run 4; then
+  check_tool bamCoverage
 fi
 
 # HOMER チェック (Step 6 を実行する場合のみ)

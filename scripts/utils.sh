@@ -143,6 +143,7 @@ parameters:
   summit_halfwidth: ${SUMMIT_HALFWIDTH}
   peak_logcpm_threshold: "${PEAK_LOGCPM_THRESHOLD}"
   binsize: ${BINSIZE}
+  write_sample_bigwig: "${WRITE_SAMPLE_BIGWIG:-true}"
   dar_fdr: "${DAR_FDR}"
   dar_lfc: "${DAR_LFC}"
   fgsea_reference_bed: "${FGSEA_REFERENCE_BED:-}"
